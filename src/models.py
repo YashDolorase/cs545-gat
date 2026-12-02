@@ -13,6 +13,10 @@ CONFIGS = {
     "GAT":   dict(hidden=8, heads=8, dropout=0.6, lr=0.005, weight_decay=5e-4),
     "GATv2": dict(hidden=8, heads=8, dropout=0.6, lr=0.005, weight_decay=5e-4),
 }
+# Stronger MLP baselines: same network and hyperparameters as MLP, but the input is extended with
+# hand-made neighbourhood features (src/features.py). The MLP itself still never sees the edges.
+for _name in ("MLP+struct", "MLP+nbr", "MLP+nbr+struct"):
+    CONFIGS[_name] = dict(CONFIGS["MLP"])
 
 
 class MLP(nn.Module):
@@ -95,7 +99,7 @@ class GAT(nn.Module):
 
 def build_model(name, in_dim, n_classes):
     cfg = CONFIGS[name]
-    if name == "MLP":
+    if name.startswith("MLP"):
         return MLP(in_dim, n_classes, **cfg)
     if name == "GCN":
         return GCN(in_dim, n_classes, **cfg)

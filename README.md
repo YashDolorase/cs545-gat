@@ -11,6 +11,7 @@ We explain Graph Attention Networks (GAT; Veličković et al., 2018), implement 
 | **E2 Attention** | Are learned attention weights close to uniform, or concentrated on same-class neighbours? |
 | **E3 Noisy neighbours** | With 0–100% extra random edges, does GAT degrade more slowly and attend less to injected edges? |
 | Stretch | GATv2; low-homophily graphs (Texas, Chameleon) |
+| Follow-up | Comparison with published results; stronger MLP baselines with neighbourhood features |
 
 ## Layout
 ```
@@ -20,6 +21,7 @@ COLAB_RUN_ORDER/Output/              the same notebooks as executed on Colab, wi
 notebooks/                           earlier runner notebooks (superseded by COLAB_RUN_ORDER/)
 src/gat_layer.py    GAT layer from scratch + equivalence check with GATConv
 src/models.py       MLP, GCN, GraphSAGE, GAT, GATv2 (paper hyperparameters)
+src/features.py     neighbourhood features for the stronger MLP baselines (MLP+struct, MLP+nbr, MLP+nbr+struct)
 src/train.py        training loop, early stopping on validation accuracy
 src/noise.py        random edge injection (E3)
 src/attention.py    attention entropy, same-class share, injected-vs-original attention
@@ -36,4 +38,7 @@ pip install -r requirements.txt
 python -m pytest tests -q
 python scripts/run_experiments.py --exp e1      # ~10 min on a T4
 python scripts/run_experiments.py --exp e3
+# follow-up (Section 9), runs on a CPU in ~30 min
+python scripts/run_experiments.py --exp e1 --models MLP+struct MLP+nbr MLP+nbr+struct --datasets Cora CiteSeer Texas Chameleon
+python scripts/run_experiments.py --exp e3 --models MLP+nbr MLP+nbr+struct
 ```

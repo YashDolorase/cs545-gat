@@ -7,6 +7,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
+from .features import augment
 from .models import CONFIGS, build_model, count_params
 
 
@@ -40,6 +41,8 @@ def train_model(name, data, seed=0, max_epochs=1000, patience=100, device=None, 
     Returns (model with best weights loaded, metrics dict).
     """
     device = device or get_device()
+    if name.startswith("MLP+"):
+        data = augment(data.cpu(), name)  # extra neighbourhood features for the stronger MLP baselines
     data = data.to(device)
     set_seed(seed)
     n_classes = int(data.y.max()) + 1

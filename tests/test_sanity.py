@@ -62,3 +62,13 @@ if __name__ == "__main__":
         if name.startswith("test_"):
             fn()
             print("ok", name)
+
+
+def test_neighbour_features():
+    from torch_geometric.data import Data
+    from src.features import augment, mean_neighbour
+    x, ei = toy_graph()
+    h = mean_neighbour(x, ei, 5)
+    assert torch.allclose(h[4], x[3]) and torch.allclose(h[0], (x[1] + x[3]) / 2)  # node 4's only neighbour is 3
+    d = augment(Data(x=x, edge_index=ei), "MLP+nbr+struct")
+    assert d.x.shape == (5, 6 * 3 + 5) and torch.equal(d.x[:, :6], x)

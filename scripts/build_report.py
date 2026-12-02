@@ -59,8 +59,9 @@ misleads. We measure it as **edge homophily** (Section 1).
 | 6. E2: Attention | Is the learned attention uniform or class-selective? |
 | 7. E3: Noisy neighbours | Accuracy and attention with random edges added |
 | 8. Stretch | GATv2 and low-homophily graphs (Texas, Chameleon) |
-| 9. Conclusions | Answers to the research questions, limitations |
-| 10. Contributions | Use of AI, resources, references |
+| 9. Follow-up checks | Comparison with published results; a stronger MLP with neighbourhood features |
+| 10. Conclusions | Answers to the research questions, limitations |
+| 11. Contributions | Use of AI, resources, references |
 """)
 
 md(r"""
@@ -75,6 +76,10 @@ md(r"""
 * **Stretch:** GATv2's dynamic attention (Section 2.3) does not change this. It matches GAT on all four graphs, and its attention is
   just as class-blind, even on the low-homophily graphs Texas and Chameleon, where GraphSAGE (separate self-weight) is
   clearly best and on Texas even the MLP beats every averaging model.
+* **Follow-up checks:** our GNN results match the published numbers (GAT within 0.7 / 1.0 points on Cora / CiteSeer, and
+  58.4 vs 58.38 on Texas). An MLP given precomputed neighbour-averaged features closes most of the gap to the GNNs
+  (2.8 / 0.8 points behind GAT on Cora / CiteSeer) and ties the best GNN on Texas and Chameleon. So most of the GNNs' gain
+  over a plain MLP comes from seeing neighbours' features at all, not from learned weighting.
 """)
 
 # ----------------------------------------------------------------------------- setup
@@ -265,7 +270,8 @@ display(pd.DataFrame(rows).set_index("layer"))
 md(r"""
 ## 4. Models and training protocol
 All models have **two layers** and use the hyperparameters from their original papers. The **MLP** ignores the edges
-completely, so it shows how much the graph itself adds.
+completely, so it shows how much the graph itself adds. Section 9.2 adds stronger MLP variants whose input
+features describe each node's neighbourhood.
 * Full-batch Adam, cross-entropy on the labelled nodes, up to 1000 epochs.
 * **Early stopping on validation accuracy** (patience 100, ties broken by validation loss); we report test accuracy of the best-validation weights.
 * **10 seeds** (0–9) per model. Each seed is shared across models, so comparisons are **paired**.
@@ -329,6 +335,7 @@ md(r"""
   sensitivity to evaluation setup.
 * GAT does beat GraphSAGE-mean consistently (+1.0 / +1.3 pts, 10/10 and 9/10 seeds).
 * Every graph model beats the MLP by 14–23 points, so the edges matter a lot. How neighbours are weighted matters much less.
+  (Section 9.2 shows that most of this gap disappears once the MLP is given neighbour-averaged input features.)
 * Cost: GAT has 4× GCN's parameters and is ~2× slower per epoch. It stops earlier, though, so total training time is similar.
 """)
 
@@ -609,7 +616,7 @@ for dsn in t.index:
     d = p.GATv2 - p.GAT
     rows.append({"dataset": dsn, "edge homophily": round(hom[dsn], 2), "GATv2 − GAT (pts)": d.mean(),
                  "paired t p-value": stats.ttest_rel(p.GATv2, p.GAT).pvalue, "GATv2 wins": f"{(d > 0).sum()}/10",
-                 "best model": p.mean().idxmax()})
+                 "best model": p[[m for m in order if m in p.columns]].mean().idxmax()})
 display(pd.DataFrame(rows).set_index("dataset").round(3))
 """)
 code(r"""
@@ -684,15 +691,169 @@ This supports the explanation from E2/E3. In these settings the bottleneck is no
 few labels available.
 """)
 
+# ----------------------------------------------------------------------------- follow-up
+md(r"""
+## 9. Follow-up checks: published benchmarks and a stronger MLP baseline
+After the progress update, the instructor asked two questions about these results:
+1. **Do we reproduce published results** on these well-studied datasets?
+2. **Is the MLP a strong enough baseline?** Our MLP from Section 4 sees only a node's own bag-of-words vector. Does it
+   do better when it is given good features that describe the node's local neighbourhood?
+
+### 9.1 Comparison with published results
+We compare our mean test accuracy (10 seeds) with the numbers printed in the original papers:
+* **Cora and CiteSeer** (public split, 20 labels per class): the GCN paper (Kipf & Welling, 2017, Table 2) and the GAT paper
+  (Veličković et al., 2018, Table 2, which also lists an MLP).
+* **Texas and Chameleon** (the 10 Geom-GCN splits, 48/32/20 %): Zhu et al. (2020, "H2GCN", Table 5) ran MLP, GCN, GAT and
+  GraphSAGE on exactly these splits.
+
+The GraphSAGE paper has no results on the Planetoid public split, and the GATv2 paper does not report Cora or CiteSeer
+on it either, so those cells are empty.
+""")
+code(r"""
+# (mean, std or None, source) exactly as printed in each paper
+PUBLISHED = {
+    ("Cora", "MLP"): (55.1, None, "GAT paper, Table 2"),     ("CiteSeer", "MLP"): (46.5, None, "GAT paper, Table 2"),
+    ("Cora", "GCN"): (81.5, None, "GCN paper, Table 2"),     ("CiteSeer", "GCN"): (70.3, None, "GCN paper, Table 2"),
+    ("Cora", "GAT"): (83.0, 0.7, "GAT paper, Table 2"),      ("CiteSeer", "GAT"): (72.5, 0.7, "GAT paper, Table 2"),
+    ("Texas", "MLP"): (81.89, 4.78, "H2GCN, Table 5"),       ("Chameleon", "MLP"): (46.36, 2.52, "H2GCN, Table 5"),
+    ("Texas", "GCN"): (59.46, 5.25, "H2GCN, Table 5"),       ("Chameleon", "GCN"): (59.82, 2.58, "H2GCN, Table 5"),
+    ("Texas", "SAGE"): (82.43, 6.14, "H2GCN, Table 5"),      ("Chameleon", "SAGE"): (58.73, 1.68, "H2GCN, Table 5"),
+    ("Texas", "GAT"): (58.38, 4.45, "H2GCN, Table 5"),       ("Chameleon", "GAT"): (54.69, 1.95, "H2GCN, Table 5"),
+}
+ALL_DS = ["Cora", "CiteSeer", "Texas", "Chameleon"]
+e1 = pd.read_csv(f"{RES}/e1_benchmark.csv")
+ours = e1.groupby(["dataset", "model"]).test_acc.agg(["mean", "std"]) * 100
+rows = []
+for ds in ALL_DS:
+    for m in ["MLP", "GCN", "SAGE", "GAT", "GATv2"]:
+        mu, sd = ours.loc[(ds, m)]
+        pub = PUBLISHED.get((ds, m))
+        rows.append({"dataset": ds, "model": m, "ours (10 seeds)": f"{mu:.1f} ± {sd:.1f}",
+                     "published": "" if pub is None else (f"{pub[0]:.1f}" + ("" if pub[1] is None else f" ± {pub[1]:.1f}")),
+                     "ours − published (pts)": "" if pub is None else f"{mu - pub[0]:+.1f}",
+                     "within published std?": "" if pub is None or pub[1] is None else ("yes" if abs(round(mu - pub[0], 1)) <= pub[1] else "no"),
+                     "source": "" if pub is None else pub[2]})
+display(pd.DataFrame(rows).set_index(["dataset", "model"]))
+""")
+md(r"""
+**Do we reproduce the published numbers? Yes for the GNNs, within about 1 point on the citation graphs.**
+* **Cora / CiteSeer.** GAT is 0.7 points below the GAT paper on Cora (inside its reported ± 0.7) and 1.0 point below on
+  CiteSeer (just outside it). GCN is 0.6 / 0.7 points above the GCN paper. Our protocol (early stopping on validation
+  accuracy, 10 seeds, one shared training loop) is close to, but not identical with, each paper's own setup, and the
+  published Cora/CiteSeer numbers carry no std (GCN) or a std of 0.7 (GAT), so gaps of this size are expected.
+  Under one shared protocol the 1.5-point GAT advantage reported in the papers shrinks to 0.2 / 0.5 points (Section 5).
+* **Our MLP is much stronger than the published MLP** (+3.9 on Cora, +10.8 on CiteSeer). The papers do not describe how
+  their MLP was trained. Ours uses dropout, weight decay and early stopping on the validation set, which matters a lot with
+  only 120 to 140 labels. So the published MLP row makes graph models look better than they are, which is exactly the
+  instructor's second question (Section 9.2).
+* **Texas / Chameleon.** GAT on Texas matches H2GCN almost exactly (58.4 vs 58.38), and all four Texas results are well
+  inside the published std (Texas has only 37 test nodes per split, so the std is about 5 points). On Chameleon the MLP
+  matches, but GCN is 4.3 points lower and GraphSAGE and GAT are 3.2 and 2.7 points higher than published. H2GCN tuned
+  hyperparameters per dataset, while we reuse the citation-graph settings, and these differences change no ranking that
+  matters here: GraphSAGE is still the best GNN and the MLP still loses to all GNNs on Chameleon but beats GCN and GAT on Texas.
+""")
+
+md(r"""
+### 9.2 A stronger MLP: hand-made neighbourhood features
+The MLP never sees the edges, but we can describe each node's neighbourhood in its **input features**. The features
+below are computed once, before training, and use no labels. The network, hyperparameters and training protocol are
+exactly those of the plain MLP (Section 4); only the input changes. The code is in `src/features.py`.
+
+| Model | Input to the MLP |
+|---|---|
+| **MLP** | the node's own features $x_i$ |
+| **MLP+struct** | $x_i$ plus 5 structural numbers: log degree, PageRank, clustering coefficient, mean neighbour degree, k-core number |
+| **MLP+nbr** | $[\,x_i \,\Vert\, \bar x^{(1)}_i \,\Vert\, \bar x^{(2)}_i\,]$: own features, average features of the 1-hop neighbours, and the 2-step average |
+| **MLP+nbr+struct** | both of the above |
+
+Here $\bar x^{(1)} = D^{-1}A\,x$ is the mean over a node's neighbours (self excluded) and $\bar x^{(2)} = D^{-1}A\,\bar x^{(1)}$.
+The **clustering coefficient** is the fraction of a node's neighbour pairs that are linked to each other. The **k-core number**
+says how deep the node sits inside the densely connected centre of the graph.
+
+The neighbour averages are what a GNN layer computes, but done once in advance and with no learned weights (the idea
+behind SGC, Wu et al. 2019, and SIGN, Frasca et al. 2020). Because $x_i$ stays in its own block, the first linear layer
+gives a node's own features and its neighbours' features **separate weights**, as GraphSAGE does.
+These runs are cheap, so they ran on a laptop CPU. Their times per epoch are not comparable with the GPU runs.
+""")
+code(r"""
+if RUN_EXPERIMENTS:
+    !python scripts/run_experiments.py --exp e1 --models MLP+struct MLP+nbr MLP+nbr+struct --datasets Cora CiteSeer Texas Chameleon
+    !python scripts/run_experiments.py --exp e3 --models MLP+nbr MLP+nbr+struct
+    e1 = pd.read_csv(f"{RES}/e1_benchmark.csv")
+MLPS = ["MLP", "MLP+struct", "MLP+nbr", "MLP+nbr+struct"]
+GNNS = ["GCN", "SAGE", "GAT", "GATv2"]
+t9 = e1.groupby(["dataset", "model"]).test_acc.agg(lambda s: f"{100*s.mean():.1f} ± {100*s.std():.1f}").unstack(0)
+display(t9.reindex(index=MLPS + GNNS, columns=ALL_DS).rename_axis("model").style.set_caption("test accuracy (%), 10 seeds / splits"))
+""")
+code(r"""
+fig, axes = plt.subplots(1, 4, figsize=(15, 3.6), sharey=True)
+show = MLPS + GNNS
+MCOL = {"MLP": "#8a8985", "MLP+struct": "#b5b4ae", "MLP+nbr": "#52514e", "MLP+nbr+struct": "#0b0b0b", **COL}
+for ax, ds in zip(axes, ALL_DS):
+    d = e1[e1.dataset == ds]
+    for k, m in enumerate(show):
+        acc = 100 * d[d.model == m].test_acc.values
+        ax.scatter(acc, k + np.random.default_rng(k).uniform(-.12, .12, len(acc)), s=10, color=MCOL[m], alpha=.4, linewidths=0)
+        ax.errorbar(acc.mean(), k, xerr=acc.std(ddof=1), fmt="o", ms=7, color=MCOL[m], elinewidth=2,
+                    markeredgecolor="white", markeredgewidth=1.2)
+    ax.axhline(len(MLPS) - .5, color="#d0cfca", lw=1)
+    ax.set_title(ds, fontsize=10); ax.set_xlabel("test accuracy (%)"); ax.grid(axis="y", visible=False)
+axes[0].set_yticks(range(len(show)), show); axes[0].set_ylim(len(show) - .4, -.6)
+plt.suptitle("MLP variants (top) vs GNNs (bottom): 10 seeds / splits per model", y=1.03, fontsize=11)
+plt.tight_layout(); plt.show()
+""")
+md("**Paired comparison** of the best MLP variant with GAT and with the best GNN on each dataset (same 10 seeds / splits):")
+code(r"""
+rows = []
+for ds in ALL_DS:
+    p = e1[e1.dataset == ds].pivot(index="seed", columns="model", values="test_acc") * 100
+    best_mlp, best_gnn = p[MLPS].mean().idxmax(), p[GNNS].mean().idxmax()
+    for other in dict.fromkeys(["GAT", best_gnn]):
+        d = p[best_mlp] - p[other]
+        rows.append({"dataset": ds, "best MLP variant": best_mlp, "vs": other, "MLP variant − GNN (pts)": d.mean(),
+                     "paired t p-value": stats.ttest_rel(p[best_mlp], p[other]).pvalue, "MLP variant wins": f"{(d > 0).sum()}/10",
+                     "gain over plain MLP (pts)": (p[best_mlp] - p.MLP).mean()})
+display(pd.DataFrame(rows).set_index(["dataset", "vs"]).round(3))
+""")
+md("**Noisy edges.** The neighbour features are built from the graph, so they also contain the injected edges of E3. "
+   "How does the stronger MLP degrade compared with the GNNs (Cora, 10 seeds)?")
+code(r"""
+e3 = pd.read_csv(f"{RES}/e3_noise.csv")
+m3 = [m for m in ["MLP", "MLP+nbr", "MLP+nbr+struct", "GCN", "SAGE", "GAT"] if m in e3.model.unique()]
+display((e3.groupby(["noise", "model"]).test_acc.mean().unstack()[m3] * 100).rename_axis("noise ratio")
+        .style.format("{:.1f}").set_caption("mean test accuracy (%), Cora"))
+""")
+md(r"""
+**Is the MLP a strong enough baseline? The plain one was not.**
+* **Structural features alone barely help** (within about 1 point on Cora, CiteSeer and Chameleon; +2.4 on Texas).
+  Degree, PageRank and clustering say where a node sits in the graph, but not what its neighbours are about.
+* **Neighbour-averaged features close most of the gap.** MLP+nbr jumps from 59.0 to 79.5 % on Cora and from 57.3 to
+  70.7 % on CiteSeer. The gap to GAT drops from 23 / 14 points to **2.8 / 0.8 points**. On Cora GAT still wins on every seed
+  ($p<0.001$), but on CiteSeer the difference is not significant ($p=0.06$), and MLP+nbr is level with GCN (70.7 vs 71.0).
+  Adding the structural features on top slightly hurts here (more inputs to fit from 120 to 140 labels).
+* **On the low-homophily graphs the stronger MLP is as good as the best GNN.** MLP+nbr+struct scores 83.8 % on Texas and
+  62.4 % on Chameleon. It beats GAT by 25.4 and 5.0 points (10/10 splits each) and ties GraphSAGE ($p=0.76$ and $0.42$).
+  Like GraphSAGE, it keeps a node's own features separate from its neighbours' averages, which is what these graphs need.
+* **Noisy edges:** MLP+nbr degrades less than GAT (−10.4 vs −13.3 points from 0 to 100 % noise) and is level with it
+  at 100 % noise (69.1 vs 69.0), still behind GraphSAGE (71.6).
+
+**What this changes.** The "graph models beat the MLP by 14 to 23 points" result from Section 5 mostly measures whether a
+model sees the neighbours' features at all, not how cleverly it weights them. A fixed, precomputed neighbour average fed to
+an MLP recovers about 85 to 95 % of that gap on the citation graphs and all of it on Texas and Chameleon. Learned
+message passing adds about 1 to 3 points on top of that on Cora and CiteSeer, and learned attention adds nothing measurable
+over GCN. This agrees with the main finding of Sections 6 to 8: GAT's attention ends up close to plain averaging.
+""")
+
 # ----------------------------------------------------------------------------- conclusions
 md(r"""
-## 9. Conclusions
+## 10. Conclusions
 | Question | Answer |
 |---|---|
 | **RQ1** Does GAT beat GCN / GraphSAGE by more than seed noise? | Not GCN (+0.2 / +0.5 pts, $p>0.2$). Yes GraphSAGE-mean (+1.0 / +1.3 pts, $p<0.01$). |
 | **RQ2** Is attention uniform or same-class focused? | **Uniform.** Entropy ≈ 99.9 % of uniform; same-class attention = same-class fraction, in every head. |
 | **RQ3** Does GAT resist noisy edges? | **No.** It degrades like GCN, and injected edges get only ~2 % less attention. GraphSAGE's separate self-weight helps more. |
 | **Stretch** GATv2 / low homophily | GATv2 ≈ GAT (no significant difference on 4 graphs); attention stays class-blind even on Texas/Chameleon, where GraphSAGE wins. |
+| **Follow-up** Published results / MLP baseline | GNN results match the papers (within about 1 point on Cora/CiteSeer). An MLP with neighbour-averaged features is within 0.8 to 2.8 points of GAT on Cora/CiteSeer and ties the best GNN on Texas/Chameleon. |
 
 **Takeaways**
 * On homophilous citation graphs, which neighbours to trust is not the bottleneck. Averaging is already a good rule,
@@ -702,6 +863,8 @@ md(r"""
 * Attention weights are only worth interpreting when they **differ from the uniform baseline**. Always plot them against
   $1/(d_i+1)$ and against the homophily level, never on their own.
 * Architecture details beyond attention, like a separate self-connection, mattered more for robustness than attention did.
+* A baseline is only fair if it gets the same information. A plain MLP overstates what message passing adds; an MLP with
+  simple neighbour-averaged features is the more honest reference point.
 
 **Limitations**
 * Only the standard public splits, one hyperparameter setting per model (taken from the papers), and no tuning. With
@@ -709,11 +872,13 @@ md(r"""
 * E2 analyses one trained model per dataset (seed 0). E3's attention numbers average over all 10 seeds.
 * GPU runs are not bit-for-bit deterministic (see Section 4), so a rerun can move individual results slightly; means changed by ≤ 0.5 points.
 * Random-edge noise is one kind of corruption. Adversarial or feature noise could behave differently.
+* The MLP variants of Section 9.2 reuse the plain MLP's hyperparameters without tuning, so they may be slightly
+  underestimated. The published Texas / Chameleon numbers come from H2GCN, which tuned per dataset.
 """)
 
 # ----------------------------------------------------------------------------- contributions
 md(r"""
-## 10. Contributions, use of AI, and resources
+## 11. Contributions, use of AI, and resources
 **Team contributions.** Individual project: Hansi Yasodara did the background reading, experiment design, code,
 experiments, analysis and the write-up.
 
@@ -735,6 +900,9 @@ my proposal. I reviewed, ran and checked the code. The from-scratch GAT layer is
 5. M. Fey & J. E. Lenssen. "Fast Graph Representation Learning with PyTorch Geometric." 2019. arXiv:1903.02428
 6. O. Shchur et al. "Pitfalls of Graph Neural Network Evaluation." 2018. arXiv:1811.05868
 7. H. Pei et al. "Geom-GCN: Geometric Graph Convolutional Networks." ICLR 2020. arXiv:2002.05287 (Texas / Chameleon splits)
+8. J. Zhu et al. "Beyond Homophily in Graph Neural Networks: Current Limitations and Effective Designs." NeurIPS 2020. arXiv:2006.11468 (published Texas / Chameleon baselines, Section 9.1)
+9. F. Wu et al. "Simplifying Graph Convolutional Networks." ICML 2019. arXiv:1902.07153
+10. F. Frasca et al. "SIGN: Scalable Inception Graph Neural Networks." 2020. arXiv:2004.11198
 """)
 
 nb = nbf.v4.new_notebook()
