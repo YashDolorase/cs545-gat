@@ -97,8 +97,9 @@ class GAT(nn.Module):
         return out
 
 
-def build_model(name, in_dim, n_classes):
-    cfg = CONFIGS[name]
+def build_model(name, in_dim, n_classes, cfg=None):
+    """`cfg` overrides the default hyperparameters (used by the tuning in scripts/tune.py)."""
+    cfg = cfg or CONFIGS[name]
     if name.startswith("MLP"):
         return MLP(in_dim, n_classes, **cfg)
     if name == "GCN":

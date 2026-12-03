@@ -26,6 +26,7 @@ src/train.py        training loop, early stopping on validation accuracy
 src/noise.py        random edge injection (E3)
 src/attention.py    attention entropy, same-class share, injected-vs-original attention
 scripts/run_experiments.py   E1 / E3 sweeps -> results/*.csv
+scripts/tune.py              equal hyperparameter search for all models -> results/tuning/
 tests/test_sanity.py
 results/            CSVs + one trained GAT per dataset (small)
 ```
@@ -41,4 +42,7 @@ python scripts/run_experiments.py --exp e3
 # follow-up (Section 9), runs on a CPU in ~30 min
 python scripts/run_experiments.py --exp e1 --models MLP+struct MLP+nbr MLP+nbr+struct --datasets Cora CiteSeer Texas Chameleon
 python scripts/run_experiments.py --exp e3 --models MLP+nbr MLP+nbr+struct
+# equal hyperparameter search for every model (Section 9.3); run workers 0..3 in parallel, ~6.5 h on a laptop CPU
+python scripts/tune.py --phase search --worker 0 --workers 4
+python scripts/tune.py --phase final  --worker 0 --workers 4
 ```

@@ -59,7 +59,7 @@ misleads. We measure it as **edge homophily** (Section 1).
 | 6. E2: Attention | Is the learned attention uniform or class-selective? |
 | 7. E3: Noisy neighbours | Accuracy and attention with random edges added |
 | 8. Stretch | GATv2 and low-homophily graphs (Texas, Chameleon) |
-| 9. Follow-up checks | Comparison with published results; a stronger MLP with neighbourhood features |
+| 9. Follow-up checks | Comparison with published results; a stronger MLP with neighbourhood features; equal tuning for all models |
 | 10. Conclusions | Answers to the research questions, limitations |
 | 11. Contributions | Use of AI, resources, references |
 """)
@@ -79,7 +79,8 @@ md(r"""
 * **Follow-up checks:** our GNN results match the published numbers (GAT within 0.7 / 1.0 points on Cora / CiteSeer, and
   58.4 vs 58.38 on Texas). An MLP given precomputed neighbour-averaged features closes most of the gap to the GNNs
   (2.8 / 0.8 points behind GAT on Cora / CiteSeer) and ties the best GNN on Texas and Chameleon. So most of the GNNs' gain
-  over a plain MLP comes from seeing neighbours' features at all, not from learned weighting.
+  over a plain MLP comes from seeing neighbours' features at all, not from learned weighting. Giving every model the
+  same small hyperparameter search (Section 9.3) does not change this.
 """)
 
 # ----------------------------------------------------------------------------- setup
@@ -693,7 +694,7 @@ few labels available.
 
 # ----------------------------------------------------------------------------- follow-up
 md(r"""
-## 9. Follow-up checks: published benchmarks and a stronger MLP baseline
+## 9. Follow-up checks: published benchmarks, a stronger MLP baseline, and tuning
 After the progress update, the instructor asked two questions about these results:
 1. **Do we reproduce published results** on these well-studied datasets?
 2. **Is the MLP a strong enough baseline?** Our MLP from Section 4 sees only a node's own bag-of-words vector. Does it
@@ -751,6 +752,7 @@ md(r"""
   matches, but GCN is 4.3 points lower and GraphSAGE and GAT are 3.2 and 2.7 points higher than published. H2GCN tuned
   hyperparameters per dataset, while we reuse the citation-graph settings, and these differences change no ranking that
   matters here: GraphSAGE is still the best GNN and the MLP still loses to all GNNs on Chameleon but beats GCN and GAT on Texas.
+  Section 9.3 tunes every model and revisits these gaps.
 """)
 
 md(r"""
@@ -844,6 +846,104 @@ message passing adds about 1 to 3 points on top of that on Cora and CiteSeer, an
 over GCN. This agrees with the main finding of Sections 6 to 8: GAT's attention ends up close to plain averaging.
 """)
 
+md(r"""
+### 9.3 Closing the two gaps: an equal tuning budget for every model
+Two caveats remain from Sections 9.1 and 9.2: the stronger MLPs reuse the plain MLP's hyperparameters, and on Chameleon
+H2GCN tuned every model while we did not. So we give **every model the same small search** on every dataset
+(`scripts/tune.py`):
+* 8 configurations per model: 2 widths × 2 dropout rates × 2 weight decays. The paper default is always one of the
+  8, and the learning rate stays at the paper value.
+
+| Model | width | dropout | weight decay |
+|---|---|---|---|
+| MLP variants, GraphSAGE | 64 or 256 | 0.5 or 0.8 | 5e-4 or 5e-3 |
+| GCN | 16 or 64 | 0.5 or 0.8 | 5e-4 or 5e-3 |
+| GAT, GATv2 | 8 heads × 8 or × 16 | 0.6 or 0.4 | 5e-4 or 5e-3 |
+
+* **Selection uses validation accuracy only**, averaged over seeds (splits) 0 to 2. The chosen configuration is then
+  re-run on all 10 seeds and reported on the test set, so the test set never influences the choice.
+* All tuned runs ran on the same laptop CPU (768 search runs + 320 final runs).
+
+Our Texas and Chameleon graphs are the same data H2GCN used: PyG's Geom-GCN version has 183 / 2,277 nodes and
+287 / 31,396 undirected edges in our copy, against 295 / 31,421 edges listed in H2GCN's Table 5, a difference of under 3 %.
+""")
+code(r"""
+TUNE = f"{RES}/tuning"
+if RUN_EXPERIMENTS:   # 4 parallel workers per phase; about 2 hours on a 16-core laptop CPU
+    for phase in ["search", "final"]:
+        !for w in 0 1 2 3; do python scripts/tune.py --phase {phase} --worker $w --workers 4 & done; wait
+read_dir = lambda pat: pd.concat([pd.read_csv(f) for f in sorted(__import__("glob").glob(f"{TUNE}/{pat}"))], ignore_index=True)
+search, tuned = read_dir("search_w*.csv"), read_dir("final_w*.csv")
+TUNE_MODELS = MLPS + GNNS
+chosen = tuned.groupby(["dataset", "model"])[["hidden", "dropout", "weight_decay"]].first()
+dflt = {m: (CONFIGS[m]["hidden"], CONFIGS[m]["dropout"], CONFIGS[m]["weight_decay"]) for m in TUNE_MODELS}
+chosen["= paper default?"] = ["yes" if tuple(r) == dflt[m] else "" for (ds, m), r in chosen.iterrows()]
+print(f"{len(search)} search runs, {len(tuned)} final runs")
+display(chosen.reindex(pd.MultiIndex.from_product([ALL_DS, TUNE_MODELS])).unstack(0)["= paper default?"]
+        .rename_axis("model").style.set_caption("is the configuration chosen on validation the paper default?"))
+""")
+code(r"""
+def fmt(s): return f"{100*s.mean():.1f} ± {100*s.std():.1f}"
+rows = []
+for ds in ALL_DS:
+    for m in TUNE_MODELS:
+        a = e1[(e1.dataset == ds) & (e1.model == m)].test_acc
+        b = tuned[(tuned.dataset == ds) & (tuned.model == m)].test_acc
+        pub = PUBLISHED.get((ds, m))
+        rows.append({"dataset": ds, "model": m, "default": fmt(a), "tuned": fmt(b), "tuned − default": f"{100*(b.mean()-a.mean()):+.1f}",
+                     "published": "" if pub is None else f"{pub[0]:.1f}",
+                     "tuned − published": "" if pub is None else f"{100*b.mean()-pub[0]:+.1f}"})
+display(pd.DataFrame(rows).set_index(["dataset", "model"]))
+""")
+code(r"""
+fig, axes = plt.subplots(1, 4, figsize=(15, 3.6), sharey=True)
+for ax, ds in zip(axes, ALL_DS):
+    d = tuned[tuned.dataset == ds]
+    for k, m in enumerate(TUNE_MODELS):
+        acc = 100 * d[d.model == m].test_acc.values
+        ax.scatter(acc, k + np.random.default_rng(k).uniform(-.12, .12, len(acc)), s=10, color=MCOL[m], alpha=.4, linewidths=0)
+        ax.errorbar(acc.mean(), k, xerr=acc.std(ddof=1), fmt="o", ms=7, color=MCOL[m], elinewidth=2,
+                    markeredgecolor="white", markeredgewidth=1.2)
+        base = 100 * e1[(e1.dataset == ds) & (e1.model == m)].test_acc.mean()
+        ax.plot(base, k, marker="|", ms=12, mew=2, color="#52514e")   # untuned mean for reference
+    ax.axhline(len(MLPS) - .5, color="#d0cfca", lw=1)
+    ax.set_title(ds, fontsize=10); ax.set_xlabel("test accuracy (%)"); ax.grid(axis="y", visible=False)
+axes[0].set_yticks(range(len(TUNE_MODELS)), TUNE_MODELS); axes[0].set_ylim(len(TUNE_MODELS) - .4, -.6)
+plt.suptitle("After equal tuning: 10 seeds / splits per model (grey tick = untuned mean)", y=1.03, fontsize=11)
+plt.tight_layout(); plt.show()
+""")
+code(r"""
+rows = []
+for ds in ALL_DS:
+    p = tuned[tuned.dataset == ds].pivot(index="seed", columns="model", values="test_acc") * 100
+    best_mlp, best_gnn = p[MLPS].mean().idxmax(), p[GNNS].mean().idxmax()
+    for other in dict.fromkeys(["GAT", best_gnn]):
+        d = p[best_mlp] - p[other]
+        rows.append({"dataset": ds, "best MLP variant": best_mlp, "vs": other, "MLP variant − GNN (pts)": d.mean(),
+                     "paired t p-value": stats.ttest_rel(p[best_mlp], p[other]).pvalue, "MLP variant wins": f"{(d > 0).sum()}/10"})
+display(pd.DataFrame(rows).set_index(["dataset", "vs"]).round(3).style.set_caption("after tuning, paired over 10 seeds / splits"))
+""")
+md(r"""
+**What tuning changes, and what it does not**
+* **The paper defaults were picked in only 7 of 32 cases, but tuning moves accuracy little.** Most means change by
+  under 2 points. The largest gains are for GAT and GATv2 on Chameleon (+2.5 / +3.2 with lower dropout and wider heads) and
+  for the plain MLP on CiteSeer (+3.6 with stronger weight decay). A few means drop, mostly by under 1 point, but by 3.8 for
+  MLP+nbr+struct on Texas. Choosing on 3 seeds is noisy,
+  especially on Texas (59 validation nodes per split), and the untuned numbers come from the GPU runs.
+* **The published-results gaps shrink.** After tuning, GCN on Chameleon is 2.5 points below H2GCN (inside its ± 2.6, was
+  4.3), and GAT and GraphSAGE are above it (59.9 and 62.0 vs 54.7 and 58.7). On Cora/CiteSeer GAT stays within 0.5 / 1.1
+  points of its paper.
+* **The stronger-MLP result holds after tuning.** On Cora the best MLP variant is still behind GAT (−1.9 pts, $p=0.001$),
+  but on CiteSeer it ties both GAT (+0.1, $p=0.82$) and GCN (−0.5, $p=0.32$). On Texas it ties GraphSAGE (+0.3, $p=0.84$)
+  and beats GAT by 26 points, and on Chameleon it ties GraphSAGE (+0.4, $p=0.61$) and beats GAT by 2.5 points (8/10 splits, $p=0.02$).
+* **GAT vs GCN after tuning.** Still no gain on the citation graphs (Cora −0.4, $p=0.53$; on CiteSeer GCN is 0.6 points
+  better, $p=0.04$). On Chameleon tuned GAT now beats tuned GCN by 2.6 points ($p<0.001$), the only setting in this project
+  where attention clearly beats fixed GCN weights. It still trails GraphSAGE and the MLP variants there, which keep a node's
+  own features separate.
+
+The conclusions of Sections 5 to 9.2 therefore do not depend on the choice of hyperparameters.
+""")
+
 # ----------------------------------------------------------------------------- conclusions
 md(r"""
 ## 10. Conclusions
@@ -853,7 +953,7 @@ md(r"""
 | **RQ2** Is attention uniform or same-class focused? | **Uniform.** Entropy ≈ 99.9 % of uniform; same-class attention = same-class fraction, in every head. |
 | **RQ3** Does GAT resist noisy edges? | **No.** It degrades like GCN, and injected edges get only ~2 % less attention. GraphSAGE's separate self-weight helps more. |
 | **Stretch** GATv2 / low homophily | GATv2 ≈ GAT (no significant difference on 4 graphs); attention stays class-blind even on Texas/Chameleon, where GraphSAGE wins. |
-| **Follow-up** Published results / MLP baseline | GNN results match the papers (within about 1 point on Cora/CiteSeer). An MLP with neighbour-averaged features is within 0.8 to 2.8 points of GAT on Cora/CiteSeer and ties the best GNN on Texas/Chameleon. |
+| **Follow-up** Published results / MLP baseline | GNN results match the papers (within about 1 point on Cora/CiteSeer). An MLP with neighbour-averaged features is within 0.8 to 2.8 points of GAT on Cora/CiteSeer and ties the best GNN on Texas/Chameleon. The same holds after giving every model an equal tuning budget (Section 9.3). |
 
 **Takeaways**
 * On homophilous citation graphs, which neighbours to trust is not the bottleneck. Averaging is already a good rule,
@@ -867,13 +967,13 @@ md(r"""
   simple neighbour-averaged features is the more honest reference point.
 
 **Limitations**
-* Only the standard public splits, one hyperparameter setting per model (taken from the papers), and no tuning. With
-  tuning, rankings can change by about a point.
+* Only the standard public splits. Sections 5 to 8 use one hyperparameter setting per model (taken from the papers);
+  Section 9.3 repeats the comparison with a small equal search for every model.
 * E2 analyses one trained model per dataset (seed 0). E3's attention numbers average over all 10 seeds.
 * GPU runs are not bit-for-bit deterministic (see Section 4), so a rerun can move individual results slightly; means changed by ≤ 0.5 points.
 * Random-edge noise is one kind of corruption. Adversarial or feature noise could behave differently.
-* The MLP variants of Section 9.2 reuse the plain MLP's hyperparameters without tuning, so they may be slightly
-  underestimated. The published Texas / Chameleon numbers come from H2GCN, which tuned per dataset.
+* The hyperparameter search of Section 9.3 is small (8 settings per model, chosen on 3 seeds). A larger search could
+  move individual numbers by a point or two, but it changed none of the conclusions here.
 """)
 
 # ----------------------------------------------------------------------------- contributions

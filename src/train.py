@@ -35,9 +35,10 @@ def evaluate(model, data):
     return res
 
 
-def train_model(name, data, seed=0, max_epochs=1000, patience=100, device=None, verbose=False):
+def train_model(name, data, seed=0, max_epochs=1000, patience=100, device=None, verbose=False, overrides=None):
     """Train one model; keep the weights with best val accuracy (ties -> lower val loss).
 
+    `overrides` replaces some default hyperparameters, e.g. {"hidden": 256, "dropout": 0.8}.
     Returns (model with best weights loaded, metrics dict).
     """
     device = device or get_device()
@@ -46,8 +47,8 @@ def train_model(name, data, seed=0, max_epochs=1000, patience=100, device=None, 
     data = data.to(device)
     set_seed(seed)
     n_classes = int(data.y.max()) + 1
-    model = build_model(name, data.num_features, n_classes).to(device)
-    cfg = CONFIGS[name]
+    cfg = {**CONFIGS[name], **(overrides or {})}
+    model = build_model(name, data.num_features, n_classes, cfg).to(device)
     opt = torch.optim.Adam(model.parameters(), lr=cfg["lr"], weight_decay=cfg["weight_decay"])
 
     best = (-1.0, float("inf"))
