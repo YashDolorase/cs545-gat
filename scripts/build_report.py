@@ -34,10 +34,12 @@ Graph neural networks (GNNs) classify a node by mixing its own features with its
 | **GraphSAGE**-mean (Hamilton et al., 2017) | $\frac{1}{d_i}$ (plain average, plus a separate self weight) | no |
 | **GAT** (Veličković et al., 2018) | $\alpha_{ij}$ = softmax of a learned score of $(h_i, h_j)$ | **yes** |
 
-GAT brings the **attention** idea from the course (transformers) to graphs. Because the weights $\alpha_{ij}$ can be
-read off, we can check what GAT has learned, not only how accurate it is.
+**Why this project.** After learning about transformers in this course and reading "Attention Is All You Need"
+(Vaswani et al., 2017), I wanted to see how much attention matters in a graph setting. GAT brings that same attention
+idea to graphs. Because the weights $\alpha_{ij}$ can be read off, we can check what GAT has learned, not only how
+accurate it is.
 
-**Key term: homophily.** Homophily ("love of the same") describes how often connected nodes belong to the same class.
+**What is homophily?** Homophily describes how often connected nodes belong to the same class.
 In a citation graph, papers mostly cite papers on the same topic. Homophily is high there, so a node's neighbours are good
 evidence for its own label. In a **low-homophily** graph most neighbours have a different label, so copying from them
 misleads. We measure it as **edge homophily** (Section 1).
@@ -84,8 +86,26 @@ md(r"""
 """)
 
 # ----------------------------------------------------------------------------- setup
-md("## 0. Setup\nWorks locally and on Google Colab. Heavy experiments live in `scripts/run_experiments.py`; "
-   "this notebook reads their cached results from `results/` (set `RUN_EXPERIMENTS = True` to recompute, ~30 min on a T4 GPU).")
+md(r"""
+## 0. Setup
+This notebook is the report. The code it runs is kept short on purpose; the details live in companion files in the
+project repository, **<https://github.com/YashDolorase/cs545-gat>** (all links below point there):
+
+| File | What it contains |
+|---|---|
+| [`src/gat_layer.py`](https://github.com/YashDolorase/cs545-gat/blob/main/src/gat_layer.py) | the GAT layer written from scratch (shown in Section 3) |
+| [`src/models.py`](https://github.com/YashDolorase/cs545-gat/blob/main/src/models.py), [`src/train.py`](https://github.com/YashDolorase/cs545-gat/blob/main/src/train.py) | the five models and the shared training loop |
+| [`src/attention.py`](https://github.com/YashDolorase/cs545-gat/blob/main/src/attention.py), [`src/noise.py`](https://github.com/YashDolorase/cs545-gat/blob/main/src/noise.py), [`src/features.py`](https://github.com/YashDolorase/cs545-gat/blob/main/src/features.py) | attention statistics, edge noise (E3), neighbourhood features (Section 9.2) |
+| [`src/report.py`](https://github.com/YashDolorase/cs545-gat/blob/main/src/report.py) | the plotting and table functions used below |
+| [`scripts/run_experiments.py`](https://github.com/YashDolorase/cs545-gat/blob/main/scripts/run_experiments.py), [`scripts/tune.py`](https://github.com/YashDolorase/cs545-gat/blob/main/scripts/tune.py) | the experiment sweeps that write the results |
+| [`results/`](https://github.com/YashDolorase/cs545-gat/tree/main/results) | result files (CSV) and the saved trained models that this notebook reads |
+| [`COLAB_RUN_ORDER/`](https://github.com/YashDolorase/cs545-gat/tree/main/COLAB_RUN_ORDER) | runner notebooks for Colab: 1 main experiments, 2 stretch experiments, 3 this report (with executed copies in `Output/`) |
+| [`tests/test_sanity.py`](https://github.com/YashDolorase/cs545-gat/blob/main/tests/test_sanity.py) | sanity tests |
+| [project proposal (PDF)](https://github.com/YashDolorase/cs545-gat/blob/main/PROJECT%20PROPOSAL/GAT_Project_Proposal_Hansi_Yasodara.pdf) | the original proposal this project implements |
+
+The heavy experiments ran beforehand (Colab T4 GPU for E1, E3 and the stretch runs; a laptop CPU for Section 9).
+This notebook reads their results from `results/`. Set `RUN_EXPERIMENTS = True` to recompute them instead.
+""")
 code(r"""
 import os, sys
 IN_COLAB = "google.colab" in sys.modules
@@ -98,16 +118,15 @@ import warnings; warnings.filterwarnings("ignore")
 os.environ.setdefault("LOKY_MAX_CPU_COUNT", "4")   # silences a harmless joblib warning on Windows
 import inspect
 import numpy as np, pandas as pd, torch, torch.nn.functional as F
-import matplotlib.pyplot as plt, networkx as nx
-from scipy import stats
-from IPython.display import display, Markdown, Code
+import networkx as nx
+from IPython.display import display, Code
 
 sys.path.insert(0, os.getcwd())
 from src.data import load_dataset, select_split, describe, edge_homophily
-from src.gat_layer import GATLayer, check_against_pyg
+from src.gat_layer import GATLayer, check_against_pyg, segment_softmax
 from src.models import CONFIGS, build_model, count_params
 from src.train import train_model, evaluate, get_device
-from src.attention import get_attention, node_attention_stats, normalized_edge_attention
+from src import report as R          # figures and tables
 
 RUN_EXPERIMENTS = False          # True: re-run E1/E3 (+ stretch in Section 8) instead of loading results/*.csv
 DATA, RES = "data", "results"
@@ -115,12 +134,7 @@ if RUN_EXPERIMENTS:
     !python scripts/run_experiments.py --exp e1
     !python scripts/run_experiments.py --exp e3
 
-# One fixed colour per model (colour follows the model in every figure)
-COL = {"GAT": "#2a78d6", "GCN": "#eb6834", "SAGE": "#1baf7a", "GATv2": "#e87ba4", "MLP": "#8a8985"}
-SAME, OTHER = "#2a78d6", "#eb6834"   # same-class vs different-class neighbour
-plt.rcParams.update({"figure.dpi": 110, "axes.spines.top": False, "axes.spines.right": False,
-                     "axes.grid": True, "grid.color": "#e6e5e1", "grid.linewidth": 0.8, "axes.axisbelow": True,
-                     "axes.edgecolor": "#8a8985", "font.size": 10, "legend.frameon": False, "lines.linewidth": 2})
+R.setup_style()
 torch.manual_seed(0); np.random.seed(0)
 print("torch", torch.__version__, "| device:", get_device())
 """)
@@ -184,27 +198,13 @@ with torch.no_grad():                            # W = identity, attention vecto
     _, (gei, galpha) = gat(x, ei, return_attention_weights=True)
 def gat_w(i, j): return galpha[((gei[0] == j) & (gei[1] == i)).nonzero()[0, 0], 0].item()
 
-pos = {0:(0,0),1:(-1,1),2:(-1.4,-.2),3:(1,.9),4:(1.2,-.5),5:(.3,-1.2),6:(2.3,.1),7:(.6,2),8:(3.3,.8)}
 G = nx.Graph(edges)
-fig, axes = plt.subplots(1, 3, figsize=(13, 3.6))
-for ax, (title, w) in zip(axes, [("GCN: 1/sqrt(d_i d_j)", gcn_w), ("Mean (GraphSAGE)", mean_w), ("GAT: learned α_ij", gat_w)]):
-    ax.set_title(f"{title}\nweights used to update node 0"); ax.axis("off")
-    nx.draw_networkx_edges(G, pos, ax=ax, edge_color="#d0cfca", width=1)
-    nbrs = [1,2,3,4,5]
-    for j in nbrs:
-        wij = w(0, j)
-        nx.draw_networkx_edges(G, pos, edgelist=[(0, j)], ax=ax, width=1 + 25 * wij, edge_color="#52514e", alpha=.75)
-        mx, my = (pos[0][0]+pos[j][0])/2, (pos[0][1]+pos[j][1])/2
-        ax.text(mx, my, f"{wij:.2f}", fontsize=9, ha="center", va="center", bbox=dict(fc="white", ec="none", pad=1))
-    nx.draw_networkx_nodes(G, pos, ax=ax, node_color=[SAME if l == 0 else OTHER for l in labels], node_size=330,
-                           edgecolors="white", linewidths=2)
-    nx.draw_networkx_labels(G, pos, ax=ax, font_color="white", font_size=9)
-    ax.text(0, -1.75, f"self-weight {w(0,0):.2f}", ha="center", fontsize=9, color="#52514e")
-plt.tight_layout(); plt.show()
+pos = {0:(0,0),1:(-1,1),2:(-1.4,-.2),3:(1,.9),4:(1.2,-.5),5:(.3,-1.2),6:(2.3,.1),7:(.6,2),8:(3.3,.8)}
+R.plot_toy_weights(G, pos, labels, {"GCN: 1/sqrt(d_i d_j)": gcn_w, "Mean over N(i) and i": mean_w, "GAT: learned α_ij": gat_w})
 """)
 md(r"""
-GCN and the mean give every neighbour of node 0 roughly the same weight. They differ only through degrees: neighbour 5 has
-fewer links than 4, so GCN gives it slightly more. The hand-set GAT puts most of the weight on the two **same-class**
+GCN and the mean give every neighbour of node 0 roughly the same weight. They differ only through degrees: neighbour 1 has
+more links (3) than the other neighbours (2), so GCN gives it slightly less (0.20 vs 0.24). The hand-set GAT puts most of the weight on the two **same-class**
 neighbours (1, 2). This is the promise of attention: it can ignore neighbours that are unhelpful.
 
 ### 2.3 A catch: GAT's attention is static
@@ -217,25 +217,16 @@ GATv2 moves the nonlinearity inside: $e_{ij}=\mathbf a^\top\mathrm{LeakyReLU}(W_
 ranking depend on $i$ ("dynamic attention"). The toy check below uses hand-set weights for both models.
 """)
 code(r"""
-# Same toy graph. Query: how much attention does each node put on SAME-class neighbours?
-def same_class_share(alpha, e_idx):
-    out = {}
-    for i in [0, 6]:
-        m = (e_idx[1] == i) & (e_idx[0] != i)
-        a, j = alpha[m], e_idx[0][m]
-        out[i] = (a[labels[j] == labels[i]].sum() / a.sum()).item()
-    return out
-
-# GAT (static): best possible single attention vector still favours class A for everyone
-static = same_class_share(galpha[:, 0], gei)
+# Same toy graph. Query: how much attention do nodes 0 (class A) and 6 (class B) put on SAME-class neighbours?
+# GAT (static): the attention vector from above still favours class A, whoever is asking
+static = R.same_class_share(galpha[:, 0], gei, labels, [0, 6])
 
 # GATv2 (dynamic), set by hand: e_ij = a . LeakyReLU(3*(h_i + h_j - 1)), a = [1, 1]
 #   same class -> LeakyReLU([3,-3]) = [3,-0.6] -> e = 2.4 ;  different class -> [0,0] -> e = 0
 hi, hj = x[gei[1]], x[gei[0]]
 e2 = (F.leaky_relu(3 * (hi + hj - 1), 0.2)).sum(-1)
-from src.gat_layer import segment_softmax
 alpha2 = segment_softmax(e2.unsqueeze(-1), gei[1], N)[:, 0]
-dynamic = same_class_share(alpha2, gei)
+dynamic = R.same_class_share(alpha2, gei, labels, [0, 6])
 
 uniform = {i: float(np.mean(labels[list(G.neighbors(i))] == labels[i])) for i in [0, 6]}
 display(pd.DataFrame({"uniform (mean)": uniform, "GAT, a favours class A": static, "GATv2, hand-set": dynamic},
@@ -251,7 +242,7 @@ possible reason the trained GAT ends up close to uniform (Section 6).
 # ----------------------------------------------------------------------------- scratch
 md(r"""
 ## 3. The GAT layer from scratch
-`src/gat_layer.py` implements the layer with plain PyTorch ops. The neighbourhood softmax is computed edge-wise with a
+[`src/gat_layer.py`](https://github.com/YashDolorase/cs545-gat/blob/main/src/gat_layer.py) implements the layer with plain PyTorch ops. The neighbourhood softmax is computed edge-wise with a
 scatter-max for numerical stability, then a scatter-sum.
 """)
 code(r"""
@@ -292,41 +283,17 @@ display(cfg.fillna("").astype(str))
 # ----------------------------------------------------------------------------- E1
 md("## 5. E1: Benchmark (RQ1)")
 code(r"""
-e1 = pd.read_csv(f"{RES}/e1_benchmark.csv")
-MAIN = ["MLP", "GCN", "SAGE", "GAT"]
-main = e1[e1.dataset.isin(["Cora", "CiteSeer"]) & e1.model.isin(MAIN)]
-tab = main.groupby(["dataset", "model"]).agg(
-    test_acc=("test_acc", lambda s: f"{100*s.mean():.1f} ± {100*s.std():.1f}"),
-    params=("params", "first"), ms_per_epoch=("ms_per_epoch", "mean"), best_epoch=("best_epoch", "mean"), runs=("seed", "count"))
-tab = tab.reindex(pd.MultiIndex.from_product([["Cora", "CiteSeer"], MAIN])).round(1)
-display(tab)
+e1 = pd.read_csv(f"{RES}/e1_benchmark.csv")        # one row per (dataset, model, seed)
+CITATION, MAIN = ["Cora", "CiteSeer"], ["MLP", "GCN", "SAGE", "GAT"]
+display(R.accuracy_table(e1, CITATION, MAIN))
 """)
 code(r"""
-fig, axes = plt.subplots(1, 2, figsize=(11, 3.4))
-for ax, ds in zip(axes, ["Cora", "CiteSeer"]):
-    d = main[main.dataset == ds]
-    for k, m in enumerate(MAIN):
-        acc = 100 * d[d.model == m].test_acc.values
-        jitter = np.random.default_rng(k).uniform(-.12, .12, len(acc))
-        ax.scatter(acc, k + jitter, s=14, color=COL[m], alpha=.45, linewidths=0)
-        ax.errorbar(acc.mean(), k, xerr=acc.std(ddof=1), fmt="o", ms=8, color=COL[m], capsize=0, elinewidth=2,
-                    markeredgecolor="white", markeredgewidth=1.5)
-        ax.text(acc.mean(), k + .3, f"{acc.mean():.1f}", ha="center", fontsize=9, color="#0b0b0b")
-    ax.set_yticks(range(len(MAIN)), MAIN); ax.set_ylim(-.6, len(MAIN) - .3)
-    ax.set_title(f"{ds}: test accuracy (%), 10 seeds"); ax.set_xlabel("test accuracy (%)"); ax.grid(axis="y", visible=False)
-plt.tight_layout(); plt.show()
+R.plot_seeds(e1, CITATION, MAIN, label_means=True, titles={d: f"{d}: test accuracy (%), 10 seeds" for d in CITATION})
 """)
 md("**Is the difference bigger than seed-to-seed noise?** Paired comparison over the 10 shared seeds "
    "(mean difference, paired t-test, and how many seeds GAT wins):")
 code(r"""
-rows = []
-for ds in ["Cora", "CiteSeer"]:
-    p = main[main.dataset == ds].pivot(index="seed", columns="model", values="test_acc") * 100
-    for b in ["GCN", "SAGE", "MLP"]:
-        diff = p.GAT - p[b]
-        rows.append({"dataset": ds, "comparison": f"GAT − {b}", "mean diff (pts)": diff.mean(), "std": diff.std(),
-                     "paired t p-value": stats.ttest_rel(p.GAT, p[b]).pvalue, "GAT wins": f"{(diff > 0).sum()}/10"})
-display(pd.DataFrame(rows).set_index(["dataset", "comparison"]).round(3))
+display(R.gat_vs_baselines(e1, CITATION, "GAT", ["GCN", "SAGE", "MLP"]))
 """)
 md(r"""
 **Answer to RQ1: no, not against GCN.**
@@ -351,60 +318,13 @@ Unless stated otherwise, values are averaged over heads. For each node $i$ with 
 * **normalised attention** $\alpha_{ij}(d_i+1)$, which equals 1 for uniform attention.
 """)
 code(r"""
-def load_gat(ds, name="GAT"):
-    data = datasets[ds]
-    m = build_model(name, data.num_features, int(data.y.max()) + 1)
-    m.load_state_dict(torch.load(f"{RES}/{name}_{ds}_seed0.pt", map_location="cpu")); m.eval()
-    return m
-
-def attention_summary(model, data, name):
-    model.eval()
-    with torch.no_grad():
-        _, atts = model(data.x, data.edge_index, return_attention=True)
-    out = []
-    for L, (ei_, a) in enumerate(atts, 1):
-        st = node_attention_stats(ei_, a.mean(1), data.y, data.num_nodes); s = st[st.degree >= 2]
-        norm = normalized_edge_attention(ei_, a.mean(1), data.num_nodes)[ei_[0] != ei_[1]]
-        out.append({"model": name, "layer": L, "entropy / uniform": (s.entropy / s.uniform_entropy).mean(),
-                    "same-class attention": s.same_class_att.mean(), "same-class fraction (uniform)": s.same_class_frac.mean(),
-                    "self attention": st.self_att.mean(), "uniform self 1/(d+1)": (1 / (st.degree + 1)).mean(),
-                    "norm. att. 5–95% range": f"{np.quantile(norm, .05):.2f}–{np.quantile(norm, .95):.2f}"})
-    return out
-
-gats = {ds: load_gat(ds) for ds in datasets}
-rows = []
-for dsn, m in gats.items():
-    print(f"{dsn}: reloaded GAT test acc = {evaluate(m, datasets[dsn])['test_acc']:.3f}")
-    rows += [{"dataset": dsn, **r} for r in attention_summary(m, datasets[dsn], "GAT")]
-e2 = pd.DataFrame(rows).set_index(["dataset", "model", "layer"])
-display(e2.round(3))
+gats = {ds: R.load_trained("GAT", ds, datasets[ds], RES) for ds in datasets}
+for ds, m in gats.items():
+    print(f"{ds}: reloaded GAT test acc = {evaluate(m, datasets[ds])['test_acc']:.3f}")
+display(R.attention_table({(ds, "GAT"): m for ds, m in gats.items()}, datasets).round(3))
 """)
 code(r"""
-ds = "Cora"; data = datasets[ds]
-(ei1, a1), (ei2, a2) = get_attention(gats[ds], data)
-st = node_attention_stats(ei1, a1, data.y, data.num_nodes)
-fig, axes = plt.subplots(1, 3, figsize=(13.5, 3.8))
-
-ax = axes[0]
-ax.scatter(st.uniform_entropy, st.entropy, s=6, color=COL["GAT"], alpha=.35, linewidths=0)
-lim = [0, st.uniform_entropy.max() * 1.03]; ax.plot(lim, lim, "--", color="#52514e", lw=1)
-ax.text(lim[1] * .55, lim[1] * .43, "uniform\n(H = log(d+1))", color="#52514e", fontsize=8)
-ax.set_xlabel("uniform entropy  log(d+1)"); ax.set_ylabel("GAT attention entropy"); ax.set_title("Entropy per node (layer 1)")
-
-ax = axes[1]
-s = st[st.degree >= 2]
-ax.scatter(s.same_class_frac, s.same_class_att, s=8, color=COL["GAT"], alpha=.3, linewidths=0)
-ax.plot([0, 1], [0, 1], "--", color="#52514e", lw=1)
-ax.set_xlabel("share of neighbours in same class"); ax.set_ylabel("share of attention on same class")
-ax.set_title("Same-class attention per node (layer 1)")
-
-ax = axes[2]
-for L, (e_, a_), c in [(1, (ei1, a1), COL["GAT"]), (2, (ei2, a2), "#184f95")]:
-    nrm = normalized_edge_attention(e_, a_, data.num_nodes)[e_[0] != e_[1]].numpy()
-    ax.hist(nrm, bins=np.linspace(.6, 1.4, 81), histtype="step", lw=2, color=c, label=f"layer {L}", density=True)
-ax.axvline(1, color="#52514e", ls="--", lw=1); ax.legend()
-ax.set_xlabel("normalised attention  α_ij (d_i+1)"); ax.set_ylabel("density"); ax.set_title("All edges: 1 = uniform")
-plt.tight_layout(); plt.show()
+R.plot_attention_diagnostics(gats["Cora"], datasets["Cora"])
 """)
 md(r"""
 Every point sits on the diagonal. Each node's attention entropy is essentially the uniform value, and the share of
@@ -415,18 +335,7 @@ uniform. CiteSeer is even flatter (table above).
 **Is this just averaging over heads?** No. Every individual head is just as flat:
 """)
 code(r"""
-rows = []
-for dsn, m in gats.items():
-    with torch.no_grad():
-        _, atts = m(datasets[dsn].x, datasets[dsn].edge_index, return_attention=True)
-    for L, (e_, a) in enumerate(atts, 1):
-        for h in range(a.size(1)):
-            sh = node_attention_stats(e_, a[:, h], datasets[dsn].y, datasets[dsn].num_nodes); sh = sh[sh.degree >= 2]
-            rows.append({"dataset": dsn, "layer": L, "head": h, "entropy / uniform": (sh.entropy / sh.uniform_entropy).mean(),
-                         "same-class att − fraction": (sh.same_class_att - sh.same_class_frac).mean()})
-heads = pd.DataFrame(rows)
-display(heads.groupby(["dataset", "layer"]).agg(heads=("head", "count"),
-        min_entropy_ratio=("entropy / uniform", "min"), max_abs_same_class_gain=("same-class att − fraction", lambda s: s.abs().max())).round(4))
+display(R.per_head_table(gats, datasets))
 """)
 md(r"""
 **Why so flat? Look at the raw scores.** Because attention is static (Section 2.3), node $i$'s weights depend only on how much
@@ -434,20 +343,7 @@ the neighbour scores $s_j=\mathbf a_{src}^\top W h_j$ vary across its neighbours
 $\exp(\cdot)$ hardly changes and the softmax is close to uniform.
 """)
 code(r"""
-rows = []
-for dsn, m in gats.items():
-    x_ = datasets[dsn].x; e_ = datasets[dsn].edge_index
-    with torch.no_grad():
-        h = m.conv1.W(x_).view(x_.size(0), m.conv1.heads, -1)
-        s_src = (h * m.conv1.att_src).sum(-1)                         # [N, heads]
-        # spread of neighbour scores within each neighbourhood
-        dst = e_[1]; sc = s_src[e_[0]]
-        cnt = torch.bincount(dst, minlength=x_.size(0)).float().clamp_min(1).unsqueeze(-1)
-        mu = torch.zeros_like(s_src).index_add(0, dst, sc) / cnt
-        var = torch.zeros_like(s_src).index_add(0, dst, (sc - mu[dst]) ** 2) / cnt
-    rows.append({"dataset": dsn, "std of s_j over all nodes": s_src.std(0).mean().item(),
-                 "mean within-neighbourhood std of s_j": var.sqrt().mean().item()})
-display(pd.DataFrame(rows).set_index("dataset").round(4))
+display(R.neighbour_score_spread(gats, datasets))
 """)
 md(r"""
 Within a neighbourhood the neighbour scores differ by only ~0.06 (Cora) and ~0.01 (CiteSeer), so
@@ -463,29 +359,7 @@ The figure shows a few nodes with large, mixed neighbourhoods. Edge width is pro
 (layer 2, the layer that produces the prediction). Blue neighbours share the centre's class; orange ones do not.
 """)
 code(r"""
-st2 = node_attention_stats(ei2, a2, data.y, data.num_nodes)
-cand = st2[(st2.degree >= 8) & (st2.degree <= 14) & (st2.same_class_frac.between(.3, .7))].index[:3].tolist()
-fig, axes = plt.subplots(1, len(cand), figsize=(4.4 * len(cand), 4.2))
-for ax, c in zip(np.atleast_1d(axes), cand):
-    m_ = (ei2[1] == c) & (ei2[0] != c)
-    nb, w = ei2[0][m_].tolist(), normalized_edge_attention(ei2, a2, data.num_nodes)[m_].tolist()
-    g = nx.star_graph(len(nb)); p = nx.circular_layout(nx.Graph([(k, k) for k in range(1, len(nb) + 1)]))
-    p[0] = np.zeros(2)
-    for k, (j, wj) in enumerate(zip(nb, w), 1):
-        ax.plot([0, p[k][0]], [0, p[k][1]], color="#52514e", lw=6 * wj, alpha=.7, solid_capstyle="round")
-        ax.text(*(p[k] * 1.22), f"{wj:.2f}", ha="center", va="center", fontsize=8, color="#52514e")
-    colors = [SAME if data.y[j] == data.y[c] else OTHER for j in nb]
-    ax.scatter([p[k][0] for k in range(1, len(nb) + 1)], [p[k][1] for k in range(1, len(nb) + 1)], s=180, c=colors,
-               edgecolors="white", linewidths=2, zorder=3)
-    ax.scatter([0], [0], s=380, c="#0b0b0b", edgecolors="white", linewidths=2, zorder=3)
-    sc_ = st2.loc[c]
-    ax.set_title(f"node {c}: {int(sc_.degree)} neighbours\nsame-class: {sc_.same_class_frac:.0%} of nbrs, {sc_.same_class_att:.0%} of attention",
-                 fontsize=9)
-    ax.set_xlim(-1.45, 1.45); ax.set_ylim(-1.45, 1.45); ax.set_aspect("equal"); ax.axis("off")
-from matplotlib.lines import Line2D
-fig.legend([Line2D([], [], marker="o", ls="", color=SAME, ms=9), Line2D([], [], marker="o", ls="", color=OTHER, ms=9)],
-           ["same class as centre", "different class"], loc="lower center", ncol=2)
-plt.tight_layout(rect=(0, .06, 1, 1)); plt.show()
+R.plot_neighbourhoods(gats["Cora"], datasets["Cora"], n=3)
 """)
 md(r"""
 ### Learned embeddings (t-SNE)
@@ -494,22 +368,8 @@ and project both 64-d (GAT) / 16-d (GCN) hidden layers with t-SNE. The **silhoue
 vectors with true labels; higher means better-separated classes) puts a number on the comparison.
 """)
 code(r"""
-from sklearn.manifold import TSNE
-from sklearn.metrics import silhouette_score
-gcn, gcn_m = train_model("GCN", data, seed=0, device=torch.device("cpu"))
-CLASS_COL = ["#2a78d6", "#eb6834", "#1baf7a", "#eda100", "#e87ba4", "#008300", "#6250d6"]
-fig, axes = plt.subplots(1, 2, figsize=(11, 4.8))
-for ax, (name, mdl) in zip(axes, [("GAT", gats["Cora"]), ("GCN", gcn)]):
-    with torch.no_grad():
-        z = mdl.embed(data.x, data.edge_index).numpy()
-    sil = silhouette_score(z, data.y.numpy())
-    xy = TSNE(2, random_state=0, init="pca", perplexity=30).fit_transform(z)
-    for k in range(7):
-        mk = data.y.numpy() == k
-        ax.scatter(xy[mk, 0], xy[mk, 1], s=4, color=CLASS_COL[k], label=f"class {k}", linewidths=0)
-    ax.set_title(f"{name} hidden layer (Cora), silhouette {sil:.3f}"); ax.set_xticks([]); ax.set_yticks([]); ax.grid(False)
-axes[1].legend(markerscale=3, loc="center left", bbox_to_anchor=(1, .5))
-plt.tight_layout(); plt.show()
+gcn, _ = train_model("GCN", datasets["Cora"], seed=0, device=torch.device("cpu"))
+R.plot_tsne({"GAT (Cora)": gats["Cora"], "GCN (Cora)": gcn}, datasets["Cora"])
 """)
 md(r"""
 **Answer to RQ2: the attention is close to uniform.** It is not concentrated on same-class neighbours beyond what
@@ -526,47 +386,19 @@ models (paired). If attention lets GAT ignore bad neighbours, its curve should f
 should get normalised attention well below 1.
 """)
 code(r"""
-e3 = pd.read_csv(f"{RES}/e3_noise.csv")
+e3 = pd.read_csv(f"{RES}/e3_noise.csv")           # one row per (model, noise ratio, seed)
 print("share of injected edges that are cross-class:", e3.injected_cross_class.dropna().mean().round(3))
-models3 = [m for m in ["GAT", "GCN", "SAGE", "MLP", "GATv2"] if m in e3.model.unique()]
-acc = e3.groupby(["model", "noise"]).test_acc.agg(["mean", "std"]) * 100
-display(acc["mean"].unstack(0)[models3].round(1).rename_axis("noise ratio").style.format("{:.1f}").set_caption("mean test accuracy (%), 10 seeds"))
+display(R.noise_table(e3, ["GAT", "GCN", "SAGE", "MLP", "GATv2"], "mean test accuracy (%), 10 seeds"))
 """)
 code(r"""
-fig, axes = plt.subplots(1, 2, figsize=(12, 3.9), gridspec_kw={"width_ratios": [1.35, 1]})
-ax = axes[0]
-for m in [m for m in ["GAT", "GCN", "SAGE", "MLP"] if m in models3]:
-    a = acc.loc[m]; xs = 100 * a.index.values
-    ax.plot(xs, a["mean"], marker="o", ms=5, color=COL[m], ls="--" if m == "MLP" else "-", label=m)
-    ax.fill_between(xs, a["mean"] - a["std"], a["mean"] + a["std"], color=COL[m], alpha=.12, linewidth=0)
-    nudge = {"GAT": .7, "GCN": -.7}.get(m, 0)
-    ax.text(xs[-1] + 2, a["mean"].iloc[-1] + nudge, m, color="#0b0b0b", va="center", fontsize=9)
-ax.set_xlabel("injected random edges (% of original)"); ax.set_ylabel("test accuracy (%)")
-ax.set_title("Cora: accuracy vs. noise (mean ± std, 10 seeds)"); ax.set_xlim(-3, 112); ax.legend(loc="upper right", ncol=2)
-
-ax = axes[1]
-g = e3[(e3.model == "GAT") & (e3.noise > 0)].groupby("noise")
-for L, c in [(1, COL["GAT"]), (2, "#184f95")]:
-    for kind, ls in [("original", "-"), ("injected", ":")]:
-        col = f"L{L}_att_{kind}"
-        ax.errorbar(100 * g[col].mean().index, g[col].mean(), yerr=g[col].std(), color=c, ls=ls, marker="o", ms=4,
-                    capsize=0, label=f"layer {L}, {kind} edges")
-ax.axhline(1, color="#52514e", lw=1, ls="--")
-ax.set_xlabel("injected random edges (% of original)"); ax.set_ylabel("mean normalised attention")
-ax.set_title("GAT attention: original vs injected edges"); ax.legend(fontsize=8)
-plt.tight_layout(); plt.show()
+R.plot_noise(e3)
 """)
 code(r"""
-rows = []
-p = e3.pivot_table(index=["noise", "seed"], columns="model", values="test_acc") * 100
-base = p.xs(0.0, level="noise")
-for m in ["GAT", "GCN", "SAGE"]:
-    drop = (base[m] - p.xs(1.0, level="noise")[m])
-    rows.append({"model": m, "acc @0%": base[m].mean(), "acc @100%": p.xs(1.0, level="noise")[m].mean(), "drop (pts)": drop.mean(), "drop std": drop.std()})
-display(pd.DataFrame(rows).set_index("model").round(2))
-d = p.xs(1.0, level="noise")
-print(f"at 100% noise: GAT − GCN = {(d.GAT - d.GCN).mean():+.2f} pts (p={stats.ttest_rel(d.GAT, d.GCN).pvalue:.3f}); "
-      f"SAGE − GAT = {(d.SAGE - d.GAT).mean():+.2f} pts (p={stats.ttest_rel(d.SAGE, d.GAT).pvalue:.4f})")
+drop, at100 = R.noise_drop(e3)
+display(drop)
+for a, b in [("GAT", "GCN"), ("SAGE", "GAT")]:
+    r = R.paired(at100[a], at100[b])
+    print(f"at 100% noise: {a} − {b} = {r['mean diff (pts)']:+.2f} pts (p={r['paired t p-value']:.4f})")
 """)
 md(r"""
 **Answer to RQ3: no.**
@@ -586,8 +418,8 @@ md(r"""
 Two follow-ups to the finding that attention ≈ averaging:
 1. **GATv2** (dynamic attention, Section 2.3) on Cora/CiteSeer and on the noisy graphs. Does a more expressive scorer lead to
    attention that is less uniform, and to better accuracy or robustness?
-2. **Low-homophily graphs:** Texas (WebKB, 183 nodes, homophily ≈ 0.1) and Chameleon (Wikipedia, 2,277 nodes,
-   homophily ≈ 0.23). Here most neighbours have a different class (on Texas, a student's page links mostly to course and faculty pages,
+2. **Low-homophily graphs:** Texas (WebKB, 183 nodes, edge homophily 0.06) and Chameleon (Wikipedia, 2,277 nodes,
+   edge homophily 0.23). Here most neighbours have a different class (on Texas, a student's page links mostly to course and faculty pages,
    not to other students' pages), so uniform averaging should hurt, which gives
    attention a reason to be selective. These use the 10 standard Geom-GCN splits (split k for seed k).
 
@@ -599,41 +431,22 @@ if RUN_EXPERIMENTS:
     !python scripts/run_experiments.py --exp e3 --models GATv2
     !python scripts/run_experiments.py --exp e1 --models MLP GCN SAGE GAT GATv2 --datasets Texas Chameleon
 e1 = pd.read_csv(f"{RES}/e1_benchmark.csv")
-hom = {ds: edge_homophily(load_dataset(ds, DATA)[1].edge_index, load_dataset(ds, DATA)[1].y) for ds in ["Cora", "CiteSeer"] + STRETCH_DS}
-order = ["MLP", "GCN", "SAGE", "GAT", "GATv2"]
-t = e1.groupby(["dataset", "model"]).test_acc.agg(lambda s: f"{100*s.mean():.1f} ± {100*s.std():.1f}").unstack()
-t = t.reindex(index=[d for d in ["Cora", "CiteSeer"] + STRETCH_DS if d in t.index], columns=[m for m in order if m in t.columns])
-t.insert(0, "edge homophily", [round(hom[d], 2) for d in t.index])
-display(t)
+ALL_DS = CITATION + STRETCH_DS
+graphs = {ds: datasets[ds] if ds in datasets else select_split(load_dataset(ds, DATA)[1], 0) for ds in ALL_DS}
+hom = {ds: edge_homophily(g.edge_index, g.y) for ds, g in graphs.items()}
+ORDER = ["MLP", "GCN", "SAGE", "GAT", "GATv2"]
+display(R.accuracy_grid(e1, ALL_DS, ORDER, homophily=hom))
 """)
 
 md(r"""
 **GATv2 vs GAT** (paired over the same 10 seeds / splits):
 """)
 code(r"""
-rows = []
-for dsn in t.index:
-    p = e1[e1.dataset == dsn].pivot(index="seed", columns="model", values="test_acc") * 100
-    d = p.GATv2 - p.GAT
-    rows.append({"dataset": dsn, "edge homophily": round(hom[dsn], 2), "GATv2 − GAT (pts)": d.mean(),
-                 "paired t p-value": stats.ttest_rel(p.GATv2, p.GAT).pvalue, "GATv2 wins": f"{(d > 0).sum()}/10",
-                 "best model": p[[m for m in order if m in p.columns]].mean().idxmax()})
-display(pd.DataFrame(rows).set_index("dataset").round(3))
+display(R.gatv2_vs_gat(e1, ALL_DS, hom, ORDER))
 """)
 code(r"""
-order_ds = sorted(t.index, key=lambda d: -hom[d])
-fig, axes = plt.subplots(1, len(order_ds), figsize=(14, 3.3), sharey=True)
-for ax, dsn in zip(axes, order_ds):
-    d = e1[e1.dataset == dsn]
-    for k, m in enumerate(order):
-        acc = 100 * d[d.model == m].test_acc.values
-        ax.scatter(acc, k + np.random.default_rng(k).uniform(-.12, .12, len(acc)), s=10, color=COL[m], alpha=.4, linewidths=0)
-        ax.errorbar(acc.mean(), k, xerr=acc.std(ddof=1), fmt="o", ms=7, color=COL[m], elinewidth=2,
-                    markeredgecolor="white", markeredgewidth=1.2)
-    ax.set_title(f"{dsn}  (homophily {hom[dsn]:.2f})", fontsize=10); ax.set_xlabel("test accuracy (%)"); ax.grid(axis="y", visible=False)
-axes[0].set_yticks(range(len(order)), order); axes[0].set_ylim(-.6, len(order) - .4)
-plt.suptitle("From high to low homophily: 10 seeds/splits per model", y=1.03, fontsize=11)
-plt.tight_layout(); plt.show()
+R.plot_seeds(e1, sorted(ALL_DS, key=lambda d: -hom[d]), ORDER, titles={d: f"{d}  (homophily {hom[d]:.2f})" for d in ALL_DS},
+             suptitle="From high to low homophily: 10 seeds/splits per model")
 """)
 md(r"""
 **Does attention become selective when it is needed?** We repeat the E2 analysis for GAT and GATv2 (seed 0) on all four
@@ -641,36 +454,12 @@ graphs. On Texas and Chameleon most neighbours belong to a different class, so a
 should shift attention towards the few same-class neighbours.
 """)
 code(r"""
-rows = []
-for dsn in order_ds:
-    dd = datasets[dsn] if dsn in datasets else select_split(load_dataset(dsn, DATA)[1], 0)
-    for name in ["GAT", "GATv2"]:
-        mdl = build_model(name, dd.num_features, int(dd.y.max()) + 1)
-        mdl.load_state_dict(torch.load(f"{RES}/{name}_{dsn}_seed0.pt", map_location="cpu"))
-        rows += [{"dataset": dsn, **r} for r in attention_summary(mdl, dd, name)]
-att_all = pd.DataFrame(rows).set_index(["dataset", "model", "layer"])
+trained = {(ds, name): R.load_trained(name, ds, graphs[ds], RES) for ds in ALL_DS for name in ["GAT", "GATv2"]}
+att_all = R.attention_table(trained, graphs)
 display(att_all[["entropy / uniform", "same-class attention", "same-class fraction (uniform)", "norm. att. 5–95% range"]].round(3))
 """)
 code(r"""
-e3v = e3[e3.model.isin(["GAT", "GATv2"])]
-fig, axes = plt.subplots(1, 2, figsize=(12, 3.6))
-ax = axes[0]
-for m in ["GAT", "GATv2"]:
-    a = e3v[e3v.model == m].groupby("noise").test_acc.agg(["mean", "std"]) * 100; xs = 100 * a.index.values
-    ax.plot(xs, a["mean"], marker="o", ms=5, color=COL[m], label=m)
-    ax.fill_between(xs, a["mean"] - a["std"], a["mean"] + a["std"], color=COL[m], alpha=.15, linewidth=0)
-ax.set_xlabel("injected random edges (% of original)"); ax.set_ylabel("test accuracy (%)"); ax.legend()
-ax.set_title("Cora with noise: GAT vs GATv2")
-ax = axes[1]
-for m in ["GAT", "GATv2"]:
-    g = e3v[(e3v.model == m) & (e3v.noise > 0)].groupby("noise")
-    for kind, ls in [("original", "-"), ("injected", ":")]:
-        ax.plot(100 * g[f"L2_att_{kind}"].mean().index, g[f"L2_att_{kind}"].mean(), ls=ls, marker="o", ms=4,
-                color=COL[m], label=f"{m}, {kind}")
-ax.axhline(1, color="#52514e", lw=1, ls="--"); ax.legend(fontsize=8, ncol=2)
-ax.set_xlabel("injected random edges (% of original)"); ax.set_ylabel("normalised attention (layer 2)")
-ax.set_title("Attention on original vs injected edges")
-plt.tight_layout(); plt.show()
+R.plot_gat_vs_gatv2_noise(e3)
 """)
 md(r"""
 **What the stretch experiments show**
@@ -721,20 +510,7 @@ PUBLISHED = {
     ("Texas", "SAGE"): (82.43, 6.14, "H2GCN, Table 5"),      ("Chameleon", "SAGE"): (58.73, 1.68, "H2GCN, Table 5"),
     ("Texas", "GAT"): (58.38, 4.45, "H2GCN, Table 5"),       ("Chameleon", "GAT"): (54.69, 1.95, "H2GCN, Table 5"),
 }
-ALL_DS = ["Cora", "CiteSeer", "Texas", "Chameleon"]
-e1 = pd.read_csv(f"{RES}/e1_benchmark.csv")
-ours = e1.groupby(["dataset", "model"]).test_acc.agg(["mean", "std"]) * 100
-rows = []
-for ds in ALL_DS:
-    for m in ["MLP", "GCN", "SAGE", "GAT", "GATv2"]:
-        mu, sd = ours.loc[(ds, m)]
-        pub = PUBLISHED.get((ds, m))
-        rows.append({"dataset": ds, "model": m, "ours (10 seeds)": f"{mu:.1f} ± {sd:.1f}",
-                     "published": "" if pub is None else (f"{pub[0]:.1f}" + ("" if pub[1] is None else f" ± {pub[1]:.1f}")),
-                     "ours − published (pts)": "" if pub is None else f"{mu - pub[0]:+.1f}",
-                     "within published std?": "" if pub is None or pub[1] is None else ("yes" if abs(round(mu - pub[0], 1)) <= pub[1] else "no"),
-                     "source": "" if pub is None else pub[2]})
-display(pd.DataFrame(rows).set_index(["dataset", "model"]))
+display(R.published_table(e1, PUBLISHED, ALL_DS))
 """)
 md(r"""
 **Do we reproduce the published numbers? Yes for the GNNs, within about 1 point on the citation graphs.**
@@ -759,7 +535,7 @@ md(r"""
 ### 9.2 A stronger MLP: hand-made neighbourhood features
 The MLP never sees the edges, but we can describe each node's neighbourhood in its **input features**. The features
 below are computed once, before training, and use no labels. The network, hyperparameters and training protocol are
-exactly those of the plain MLP (Section 4); only the input changes. The code is in `src/features.py`.
+exactly those of the plain MLP (Section 4); only the input changes. The code is in [`src/features.py`](https://github.com/YashDolorase/cs545-gat/blob/main/src/features.py).
 
 | Model | Input to the MLP |
 |---|---|
@@ -782,48 +558,22 @@ if RUN_EXPERIMENTS:
     !python scripts/run_experiments.py --exp e1 --models MLP+struct MLP+nbr MLP+nbr+struct --datasets Cora CiteSeer Texas Chameleon
     !python scripts/run_experiments.py --exp e3 --models MLP+nbr MLP+nbr+struct
     e1 = pd.read_csv(f"{RES}/e1_benchmark.csv")
-MLPS = ["MLP", "MLP+struct", "MLP+nbr", "MLP+nbr+struct"]
-GNNS = ["GCN", "SAGE", "GAT", "GATv2"]
-t9 = e1.groupby(["dataset", "model"]).test_acc.agg(lambda s: f"{100*s.mean():.1f} ± {100*s.std():.1f}").unstack(0)
-display(t9.reindex(index=MLPS + GNNS, columns=ALL_DS).rename_axis("model").style.set_caption("test accuracy (%), 10 seeds / splits"))
+    e3 = pd.read_csv(f"{RES}/e3_noise.csv")
+MLPS, GNNS = R.MLPS, R.GNNS
+display(R.accuracy_grid(e1, ALL_DS, MLPS + GNNS).T.rename_axis("model").style.set_caption("test accuracy (%), 10 seeds / splits"))
 """)
 code(r"""
-fig, axes = plt.subplots(1, 4, figsize=(15, 3.6), sharey=True)
-show = MLPS + GNNS
-MCOL = {"MLP": "#8a8985", "MLP+struct": "#b5b4ae", "MLP+nbr": "#52514e", "MLP+nbr+struct": "#0b0b0b", **COL}
-for ax, ds in zip(axes, ALL_DS):
-    d = e1[e1.dataset == ds]
-    for k, m in enumerate(show):
-        acc = 100 * d[d.model == m].test_acc.values
-        ax.scatter(acc, k + np.random.default_rng(k).uniform(-.12, .12, len(acc)), s=10, color=MCOL[m], alpha=.4, linewidths=0)
-        ax.errorbar(acc.mean(), k, xerr=acc.std(ddof=1), fmt="o", ms=7, color=MCOL[m], elinewidth=2,
-                    markeredgecolor="white", markeredgewidth=1.2)
-    ax.axhline(len(MLPS) - .5, color="#d0cfca", lw=1)
-    ax.set_title(ds, fontsize=10); ax.set_xlabel("test accuracy (%)"); ax.grid(axis="y", visible=False)
-axes[0].set_yticks(range(len(show)), show); axes[0].set_ylim(len(show) - .4, -.6)
-plt.suptitle("MLP variants (top) vs GNNs (bottom): 10 seeds / splits per model", y=1.03, fontsize=11)
-plt.tight_layout(); plt.show()
+R.plot_seeds(e1, ALL_DS, MLPS + GNNS, separator=len(MLPS),
+             suptitle="MLP variants (top) vs GNNs (bottom): 10 seeds / splits per model")
 """)
 md("**Paired comparison** of the best MLP variant with GAT and with the best GNN on each dataset (same 10 seeds / splits):")
 code(r"""
-rows = []
-for ds in ALL_DS:
-    p = e1[e1.dataset == ds].pivot(index="seed", columns="model", values="test_acc") * 100
-    best_mlp, best_gnn = p[MLPS].mean().idxmax(), p[GNNS].mean().idxmax()
-    for other in dict.fromkeys(["GAT", best_gnn]):
-        d = p[best_mlp] - p[other]
-        rows.append({"dataset": ds, "best MLP variant": best_mlp, "vs": other, "MLP variant − GNN (pts)": d.mean(),
-                     "paired t p-value": stats.ttest_rel(p[best_mlp], p[other]).pvalue, "MLP variant wins": f"{(d > 0).sum()}/10",
-                     "gain over plain MLP (pts)": (p[best_mlp] - p.MLP).mean()})
-display(pd.DataFrame(rows).set_index(["dataset", "vs"]).round(3))
+display(R.best_mlp_vs_gnn(e1, ALL_DS))
 """)
 md("**Noisy edges.** The neighbour features are built from the graph, so they also contain the injected edges of E3. "
    "How does the stronger MLP degrade compared with the GNNs (Cora, 10 seeds)?")
 code(r"""
-e3 = pd.read_csv(f"{RES}/e3_noise.csv")
-m3 = [m for m in ["MLP", "MLP+nbr", "MLP+nbr+struct", "GCN", "SAGE", "GAT"] if m in e3.model.unique()]
-display((e3.groupby(["noise", "model"]).test_acc.mean().unstack()[m3] * 100).rename_axis("noise ratio")
-        .style.format("{:.1f}").set_caption("mean test accuracy (%), Cora"))
+display(R.noise_table(e3, ["MLP", "MLP+nbr", "MLP+nbr+struct", "GCN", "SAGE", "GAT"], "mean test accuracy (%), Cora"))
 """)
 md(r"""
 **Is the MLP a strong enough baseline? The plain one was not.**
@@ -850,7 +600,7 @@ md(r"""
 ### 9.3 Closing the two gaps: an equal tuning budget for every model
 Two caveats remain from Sections 9.1 and 9.2: the stronger MLPs reuse the plain MLP's hyperparameters, and on Chameleon
 H2GCN tuned every model while we did not. So we give **every model the same small search** on every dataset
-(`scripts/tune.py`):
+([`scripts/tune.py`](https://github.com/YashDolorase/cs545-gat/blob/main/scripts/tune.py)):
 * 8 configurations per model: 2 widths × 2 dropout rates × 2 weight decays. The paper default is always one of the
   8, and the learning rate stays at the paper value.
 
@@ -872,56 +622,20 @@ TUNE = f"{RES}/tuning"
 if RUN_EXPERIMENTS:   # 4 parallel workers per phase; about 2 hours on a 16-core laptop CPU
     for phase in ["search", "final"]:
         !for w in 0 1 2 3; do python scripts/tune.py --phase {phase} --worker $w --workers 4 & done; wait
-read_dir = lambda pat: pd.concat([pd.read_csv(f) for f in sorted(__import__("glob").glob(f"{TUNE}/{pat}"))], ignore_index=True)
-search, tuned = read_dir("search_w*.csv"), read_dir("final_w*.csv")
+search, tuned = R.read_tuning(TUNE)
 TUNE_MODELS = MLPS + GNNS
-chosen = tuned.groupby(["dataset", "model"])[["hidden", "dropout", "weight_decay"]].first()
-dflt = {m: (CONFIGS[m]["hidden"], CONFIGS[m]["dropout"], CONFIGS[m]["weight_decay"]) for m in TUNE_MODELS}
-chosen["= paper default?"] = ["yes" if tuple(r) == dflt[m] else "" for (ds, m), r in chosen.iterrows()]
 print(f"{len(search)} search runs, {len(tuned)} final runs")
-display(chosen.reindex(pd.MultiIndex.from_product([ALL_DS, TUNE_MODELS])).unstack(0)["= paper default?"]
-        .rename_axis("model").style.set_caption("is the configuration chosen on validation the paper default?"))
+display(R.chosen_is_default(tuned, ALL_DS, TUNE_MODELS))
 """)
 code(r"""
-def fmt(s): return f"{100*s.mean():.1f} ± {100*s.std():.1f}"
-rows = []
-for ds in ALL_DS:
-    for m in TUNE_MODELS:
-        a = e1[(e1.dataset == ds) & (e1.model == m)].test_acc
-        b = tuned[(tuned.dataset == ds) & (tuned.model == m)].test_acc
-        pub = PUBLISHED.get((ds, m))
-        rows.append({"dataset": ds, "model": m, "default": fmt(a), "tuned": fmt(b), "tuned − default": f"{100*(b.mean()-a.mean()):+.1f}",
-                     "published": "" if pub is None else f"{pub[0]:.1f}",
-                     "tuned − published": "" if pub is None else f"{100*b.mean()-pub[0]:+.1f}"})
-display(pd.DataFrame(rows).set_index(["dataset", "model"]))
+display(R.tuning_table(e1, tuned, PUBLISHED, ALL_DS, TUNE_MODELS))
 """)
 code(r"""
-fig, axes = plt.subplots(1, 4, figsize=(15, 3.6), sharey=True)
-for ax, ds in zip(axes, ALL_DS):
-    d = tuned[tuned.dataset == ds]
-    for k, m in enumerate(TUNE_MODELS):
-        acc = 100 * d[d.model == m].test_acc.values
-        ax.scatter(acc, k + np.random.default_rng(k).uniform(-.12, .12, len(acc)), s=10, color=MCOL[m], alpha=.4, linewidths=0)
-        ax.errorbar(acc.mean(), k, xerr=acc.std(ddof=1), fmt="o", ms=7, color=MCOL[m], elinewidth=2,
-                    markeredgecolor="white", markeredgewidth=1.2)
-        base = 100 * e1[(e1.dataset == ds) & (e1.model == m)].test_acc.mean()
-        ax.plot(base, k, marker="|", ms=12, mew=2, color="#52514e")   # untuned mean for reference
-    ax.axhline(len(MLPS) - .5, color="#d0cfca", lw=1)
-    ax.set_title(ds, fontsize=10); ax.set_xlabel("test accuracy (%)"); ax.grid(axis="y", visible=False)
-axes[0].set_yticks(range(len(TUNE_MODELS)), TUNE_MODELS); axes[0].set_ylim(len(TUNE_MODELS) - .4, -.6)
-plt.suptitle("After equal tuning: 10 seeds / splits per model (grey tick = untuned mean)", y=1.03, fontsize=11)
-plt.tight_layout(); plt.show()
+R.plot_seeds(tuned, ALL_DS, TUNE_MODELS, separator=len(MLPS), reference=e1,
+             suptitle="After equal tuning: 10 seeds / splits per model (grey tick = untuned mean)")
 """)
 code(r"""
-rows = []
-for ds in ALL_DS:
-    p = tuned[tuned.dataset == ds].pivot(index="seed", columns="model", values="test_acc") * 100
-    best_mlp, best_gnn = p[MLPS].mean().idxmax(), p[GNNS].mean().idxmax()
-    for other in dict.fromkeys(["GAT", best_gnn]):
-        d = p[best_mlp] - p[other]
-        rows.append({"dataset": ds, "best MLP variant": best_mlp, "vs": other, "MLP variant − GNN (pts)": d.mean(),
-                     "paired t p-value": stats.ttest_rel(p[best_mlp], p[other]).pvalue, "MLP variant wins": f"{(d > 0).sum()}/10"})
-display(pd.DataFrame(rows).set_index(["dataset", "vs"]).round(3).style.set_caption("after tuning, paired over 10 seeds / splits"))
+display(R.best_mlp_vs_gnn(tuned, ALL_DS, gain=False).style.set_caption("after tuning, paired over 10 seeds / splits"))
 """)
 md(r"""
 **What tuning changes, and what it does not**
@@ -941,7 +655,8 @@ md(r"""
   where attention clearly beats fixed GCN weights. It still trails GraphSAGE and the MLP variants there, which keep a node's
   own features separate.
 
-The conclusions of Sections 5 to 9.2 therefore do not depend on the choice of hyperparameters.
+The main conclusions of Sections 5 to 9.2 therefore do not depend on the choice of hyperparameters. The one change is on
+Chameleon, where tuned GAT now clearly beats tuned GCN.
 """)
 
 # ----------------------------------------------------------------------------- conclusions
@@ -979,8 +694,13 @@ md(r"""
 # ----------------------------------------------------------------------------- contributions
 md(r"""
 ## 11. Contributions, use of AI, and resources
-**Team contributions.** Individual project: Hansi Yasodara did the background reading, experiment design, code,
-experiments, analysis and the write-up.
+**Team contributions.** Individual project. I did the background reading, experiment design, code, experiments,
+analysis and the write-up.
+
+**Why I picked this topic.** My MSc research, and now my PhD research, is about finding cheaper alternatives to
+expensive GNNs. GAT is one of the more expensive GNNs (Section 5: about 4 times GCN's parameters and 2 times slower per
+epoch), so testing whether its attention is worth that cost fits directly with that research. The stronger-MLP results
+in Section 9.2 point the same way: much of the benefit can come from cheap, precomputed neighbour features.
 
 **How AI was used.** I used Claude Code (Anthropic) as a coding assistant to help scaffold the code (`src/`, `scripts/`,
 tests), debug the experiment pipeline, and draft parts of this notebook's text and figures. All design decisions follow
@@ -990,7 +710,7 @@ my proposal. I reviewed, ran and checked the code. The from-scratch GAT layer is
 **Resources and existing code.**
 * PyTorch and **PyTorch Geometric** (Fey & Lenssen, 2019): datasets, `GCNConv`, `SAGEConv`, `GATv2Conv`, and `GATConv`
   (used only as a reference for checking our layer).
-* Hyperparameters from the GCN and GAT papers. Google Colab (T4 GPU) for all experiments.
+* Hyperparameters from the GCN and GAT papers. Google Colab (T4 GPU) for E1, E3 and the stretch runs; a laptop CPU for the Section 9 runs.
 
 **References**
 1. P. Veličković et al. "Graph Attention Networks." ICLR 2018. arXiv:1710.10903
@@ -1003,6 +723,7 @@ my proposal. I reviewed, ran and checked the code. The from-scratch GAT layer is
 8. J. Zhu et al. "Beyond Homophily in Graph Neural Networks: Current Limitations and Effective Designs." NeurIPS 2020. arXiv:2006.11468 (published Texas / Chameleon baselines, Section 9.1)
 9. F. Wu et al. "Simplifying Graph Convolutional Networks." ICML 2019. arXiv:1902.07153
 10. F. Frasca et al. "SIGN: Scalable Inception Graph Neural Networks." 2020. arXiv:2004.11198
+11. A. Vaswani et al. "Attention Is All You Need." NeurIPS 2017. arXiv:1706.03762
 """)
 
 nb = nbf.v4.new_notebook()

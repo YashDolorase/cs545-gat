@@ -25,6 +25,7 @@ src/features.py     neighbourhood features for the stronger MLP baselines (MLP+s
 src/train.py        training loop, early stopping on validation accuracy
 src/noise.py        random edge injection (E3)
 src/attention.py    attention entropy, same-class share, injected-vs-original attention
+src/report.py       figures and tables used by the report notebook (keeps the notebook's code short)
 scripts/run_experiments.py   E1 / E3 sweeps -> results/*.csv
 scripts/tune.py              equal hyperparameter search for all models -> results/tuning/
 tests/test_sanity.py
