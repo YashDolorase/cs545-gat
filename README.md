@@ -18,7 +18,6 @@ We explain Graph Attention Networks (GAT; Veličković et al., 2018), implement 
 GAT_Project.ipynb                    report notebook (the deliverable)
 COLAB_RUN_ORDER/                     run on Colab in order: 1 main experiments, 2 stretch, 3 report
 COLAB_RUN_ORDER/Output/              the same notebooks as executed on Colab, with outputs
-notebooks/                           earlier runner notebooks (superseded by COLAB_RUN_ORDER/)
 src/gat_layer.py    GAT layer from scratch + equivalence check with GATConv
 src/models.py       MLP, GCN, GraphSAGE, GAT, GATv2 (paper hyperparameters)
 src/features.py     neighbourhood features for the stronger MLP baselines (MLP+struct, MLP+nbr, MLP+nbr+struct)
